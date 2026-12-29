@@ -9,5 +9,5 @@ Cross-platform, code-based messaging, calling, and video feed web app.
 - Locked video feed that activates on the first post
 
 ## Live App
-Once GitHub Pages is enabled, your link will be:
-`https://<your-username>.github.io/vora/`
+Open Vora live on GitHub Pages:
+https://ljbby60.github.io/vora/
