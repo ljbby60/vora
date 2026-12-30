@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>Vora</title>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
   <style>
     :root {
       --bg: #09060F;
@@ -880,11 +882,12 @@
       </div>
 
       <div id="qr-pane-scan" class="hidden" style="display:flex; flex-direction:column; gap:10px; text-align:center;">
-        <div style="width:100%; height:190px; border-radius:16px; overflow:hidden; background:#000; border:1px solid var(--line); position:relative; display:flex; align-items:center; justify-content:center;">
+        <div style="width:100%; height:240px; border-radius:16px; overflow:hidden; background:#000; border:1px solid var(--line); position:relative; display:flex; align-items:center; justify-content:center;">
           <video id="scan-video" autoplay muted playsinline style="width:100%; height:100%; object-fit:cover;"></video>
-          <span id="scan-status" style="position:absolute; font-size:12px; color:var(--muted); padding:0 16px;">Point camera at a Vora QR code</span>
+          <div style="position:absolute; width:165px; height:165px; border:2px solid rgba(168,85,247,0.85); border-radius:16px; box-shadow:0 0 0 9999px rgba(9,6,15,0.42); pointer-events:none;"></div>
+          <span id="scan-status" style="position:absolute; bottom:10px; left:12px; right:12px; font-size:12px; color:#F5F3FF; background:rgba(9,6,15,0.72); padding:5px 10px; border-radius:999px;">Point camera at a Vora QR code</span>
         </div>
-        <p style="margin:0; font-size:11px; color:var(--muted);">If camera is unavailable in preview, paste a friend's Vora Code under “Enter Code”.</p>
+        <p style="margin:0; font-size:11px; color:var(--muted);">Scanning adds the contact on both phones automatically. You can also scan with your phone's regular camera.</p>
       </div>
     </div>
   </div>
@@ -972,9 +975,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const emptyStore = () => ({
     user: null,      // { name, handle, voraId, color, followers, following }
     lock: null,      // { method: 'pin'|'pattern'|'signature', pinLen?, hash?, sig? }
-    contacts: [],    // [{ id, voraId, name, note, color, messages: [] }]
+    contacts: [],    // [{ id, voraId, name, note, color, unread?, messages: [] }]
     calls: [],       // [{ id, name, voraId, mode, time }]
-    videos: []       // [{ id, url, author, caption, likes, liked, comments: [] }]
+    videos: [],      // [{ id, url, author, caption, likes, liked, comments: [] }]
+    seenMsgIds: [],  // deduplication for cross-device relay messages
+    lastSyncTs: 0    // last received relay timestamp (unix seconds)
   });
 
   function readStore() {
@@ -988,6 +993,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   function writeStore() {
     try {
+      if (Array.isArray(db.seenMsgIds) && db.seenMsgIds.length > 500) {
+        db.seenMsgIds = db.seenMsgIds.slice(-500);
+      }
       const safe = Object.assign({}, db, {
         videos: db.videos.filter(v => !String(v.url).startsWith('blob:'))
       });
@@ -1014,6 +1022,14 @@ document.addEventListener('DOMContentLoaded', () => {
     unlockBuf: '',
     unlockSigStrokes: [],
     scanStream: null,
+    scanRaf: null,
+    scanCanvas: null,
+    scanDetector: null,
+    scanBusy: false,
+    relaySource: null,
+    relayReconnectTimer: null,
+    relayOnline: false,
+    pendingIncoming: null,
     pendingVideoUrl: null,
     confirmCallback: null,
     call: {
@@ -1071,26 +1087,54 @@ document.addEventListener('DOMContentLoaded', () => {
       toast(text);
     }
   }
-  function getShareUrl(voraId) {
+  function getShareUrl(voraId, name) {
     const isHosted = window.location.protocol === 'http:' || window.location.protocol === 'https:';
     if (!isHosted) return null;
-    return `${window.location.origin}${window.location.pathname}?code=${encodeURIComponent(voraId)}`;
+    const base = `${window.location.origin}${window.location.pathname}?code=${encodeURIComponent(voraId)}`;
+    return name ? `${base}&name=${encodeURIComponent(name)}` : base;
   }
-  function checkIncomingCode() {
-    if (!db.user) return;
+  function parseVoraQr(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return null;
+    // Try URL or vora:// scheme
+    try {
+      const normalized = text.startsWith('vora://') ? text.replace('vora://', 'https://vora.local/') : text;
+      if (/^https?:\/\//i.test(normalized)) {
+        const u = new URL(normalized);
+        const c = (u.searchParams.get('code') || '').trim().toUpperCase();
+        const n = (u.searchParams.get('name') || '').trim();
+        if (c) return { code: c, name: n };
+      }
+    } catch (e) {}
+    // Try raw VORA code inside text
+    const m = text.toUpperCase().match(/VORA-[A-Z0-9]{4}-[A-Z0-9]{4}/);
+    if (m) return { code: m[0], name: '' };
+    const clean = text.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    if (clean.length >= 4) return { code: clean, name: '' };
+    return null;
+  }
+  function captureIncomingFromUrl() {
     try {
       const params = new URLSearchParams(window.location.search);
       const raw = params.get('code');
       if (!raw) return;
       const code = raw.trim().toUpperCase();
-      if (!code || code === db.user.voraId) return;
-      const exists = db.contacts.some(c => c.voraId === code);
-      if (exists) return;
-      openQrModal('enter');
-      const input = $('add-code-input');
-      if (input) input.value = code;
-      toast('Friend code ready to add');
+      const name = (params.get('name') || '').trim();
+      if (code) state.pendingIncoming = { code, name };
     } catch (e) {}
+  }
+  captureIncomingFromUrl();
+
+  function checkIncomingCode() {
+    if (!db.user || !state.pendingIncoming) return;
+    const { code, name } = state.pendingIncoming;
+    state.pendingIncoming = null;
+    try {
+      const cleanUrl = `${window.location.origin}${window.location.pathname}`;
+      window.history.replaceState({}, document.title, cleanUrl);
+    } catch (e) {}
+    if (!code || code === db.user.voraId) return;
+    addContactAndSync(code, name, null, { openChatAfter: true, sendSync: true });
   }
   function openConfirm(title, desc, onOk) {
     $('cm-title').textContent = title;
@@ -1111,48 +1155,279 @@ document.addEventListener('DOMContentLoaded', () => {
     return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
   }
 
-  // Pure JS deterministic matrix QR-style renderer (ZERO external CDN!)
+  // Real ISO/IEC 18004 scannable QR code renderer
   function drawQrCanvas(canvas, payload) {
     if (!canvas || !canvas.getContext) return;
     const ctx = canvas.getContext('2d');
-    const size = 21;
-    const w = canvas.width = 168;
-    const h = canvas.height = 168;
-    const cell = Math.floor(w / size);
-    const pad = Math.floor((w - cell * size) / 2);
-
+    const w = canvas.width = 220;
+    const h = canvas.height = 220;
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = '#140E21';
 
-    const drawFinder = (r0, c0) => {
-      for (let r = 0; r < 7; r++) {
-        for (let c = 0; c < 7; c++) {
-          const border = r === 0 || r === 6 || c === 0 || c === 6;
-          const inner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-          if (border || inner) ctx.fillRect(pad + (c0 + c) * cell, pad + (r0 + r) * cell, cell, cell);
+    if (typeof window.qrcode === 'function') {
+      try {
+        const qr = window.qrcode(0, 'M');
+        qr.addData(String(payload || ''));
+        qr.make();
+        const count = qr.getModuleCount();
+        const quiet = 4;
+        const total = count + quiet * 2;
+        const cell = Math.floor(w / total);
+        const offset = Math.floor((w - cell * total) / 2);
+        ctx.fillStyle = '#000000';
+        for (let r = 0; r < count; r++) {
+          for (let c = 0; c < count; c++) {
+            if (qr.isDark(r, c)) {
+              ctx.fillRect(offset + (c + quiet) * cell, offset + (r + quiet) * cell, cell, cell);
+            }
+          }
         }
+        return;
+      } catch (e) {}
+    }
+    ctx.fillStyle = '#140E21';
+    ctx.font = 'bold 12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('QR library offline', w / 2, h / 2);
+  }
+
+  // =========================================================================
+  // CROSS-DEVICE REAL-TIME RELAY (MUTUAL CONTACT SYNC & MESSAGING)
+  // =========================================================================
+  const RELAY_BASE = 'https://ntfy.sh';
+  function inboxTopic(voraId) {
+    return 'vora-v1-' + hashStr(String(voraId || '').trim().toUpperCase());
+  }
+  function makeMsgId() {
+    return 'm_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+  }
+  function isMsgSeen(id) {
+    if (!id) return false;
+    if (!Array.isArray(db.seenMsgIds)) db.seenMsgIds = [];
+    return db.seenMsgIds.includes(id);
+  }
+  function markMsgSeen(id) {
+    if (!id) return;
+    if (!Array.isArray(db.seenMsgIds)) db.seenMsgIds = [];
+    if (!db.seenMsgIds.includes(id)) db.seenMsgIds.push(id);
+  }
+  function updateRelayBadge() {
+    const sub = $('header-sub');
+    if (!sub || !db.user) return;
+    const dot = state.relayOnline ? '● Live' : '○ Connecting...';
+    sub.textContent = `${db.user.voraId} · ${dot}`;
+  }
+
+  async function relaySend(targetCode, packet) {
+    if (!targetCode) return false;
+    try {
+      const res = await fetch(`${RELAY_BASE}/${inboxTopic(targetCode)}`, {
+        method: 'POST',
+        body: JSON.stringify(packet)
+      });
+      return res.ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function addContactAndSync(code, name, color, opts) {
+    const options = opts || {};
+    const cleanCode = String(code || '').trim().toUpperCase();
+    if (!cleanCode || !db.user) return null;
+    if (cleanCode === db.user.voraId) {
+      toast("That's your own Vora Code");
+      return null;
+    }
+
+    let c = db.contacts.find(x => x.voraId === cleanCode);
+    const isNew = !c;
+    if (!c) {
+      c = {
+        id: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        voraId: cleanCode,
+        name: (name && name.trim()) ? name.trim() : cleanCode,
+        note: '',
+        color: color || COLORS[Math.floor(Math.random() * COLORS.length)],
+        unread: 0,
+        messages: []
+      };
+      db.contacts.unshift(c);
+    } else {
+      if (name && name.trim() && (c.name === c.voraId || !c.name)) c.name = name.trim();
+      if (color && !c.color) c.color = color;
+    }
+    writeStore();
+
+    if (options.sendSync !== false) {
+      relaySend(cleanCode, {
+        type: 'contact_sync',
+        msgId: makeMsgId(),
+        fromCode: db.user.voraId,
+        fromName: db.user.name || db.user.voraId,
+        fromColor: db.user.color || COLORS[0],
+        ts: Date.now()
+      });
+    }
+
+    renderApp();
+    if (options.openChatAfter) {
+      openChat(c.id);
+      if (isNew) toast(`Connected with ${c.name}`);
+    }
+    return c;
+  }
+
+  function handleRelayPacket(rawStr, eventTime) {
+    if (!db.user || !rawStr) return;
+    let pkt;
+    try { pkt = JSON.parse(rawStr); } catch (e) { return; }
+    if (!pkt || !pkt.type || !pkt.fromCode) return;
+    const fromCode = String(pkt.fromCode).trim().toUpperCase();
+    if (!fromCode || fromCode === db.user.voraId) return;
+    if (pkt.msgId && isMsgSeen(pkt.msgId)) return;
+
+    markMsgSeen(pkt.msgId);
+    if (eventTime && eventTime > (db.lastSyncTs || 0)) db.lastSyncTs = eventTime;
+
+    if (pkt.type === 'contact_sync' || pkt.type === 'contact_ack') {
+      const existed = db.contacts.some(x => x.voraId === fromCode);
+      const c = addContactAndSync(fromCode, pkt.fromName, pkt.fromColor, { openChatAfter: false, sendSync: false });
+      if (c) {
+        if (pkt.fromName && (c.name === c.voraId || !existed)) c.name = pkt.fromName;
+        if (pkt.fromColor) c.color = pkt.fromColor;
+        writeStore();
+        if (state.activeChatId === c.id) {
+          $('chat-name').textContent = c.name;
+          $('chat-avatar').textContent = initials(c.name);
+          $('chat-avatar').style.background = c.color || COLORS[0];
+        }
+        renderApp();
       }
-    };
-    drawFinder(0, 0);
-    drawFinder(0, size - 7);
-    drawFinder(size - 7, 0);
+      if (!existed) {
+        toast(`${pkt.fromName || fromCode} added you on Vora!`);
+      }
+      if (pkt.type === 'contact_sync') {
+        relaySend(fromCode, {
+          type: 'contact_ack',
+          msgId: makeMsgId(),
+          fromCode: db.user.voraId,
+          fromName: db.user.name || db.user.voraId,
+          fromColor: db.user.color || COLORS[0],
+          ts: Date.now()
+        });
+      }
+      return;
+    }
 
-    let seed = 0;
-    for (let i = 0; i < payload.length; i++) seed = (Math.imul(seed, 31) + payload.charCodeAt(i)) >>> 0;
-    const nextBit = () => {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      return (seed >>> 24) & 1;
-    };
-
-    for (let r = 0; r < size; r++) {
-      for (let c = 0; c < size; c++) {
-        const inFinder = (r < 8 && c < 8) || (r < 8 && c >= size - 8) || (r >= size - 8 && c < 8);
-        if (inFinder) continue;
-        if (nextBit()) ctx.fillRect(pad + c * cell, pad + r * cell, cell, cell);
+    if (pkt.type === 'chat' && typeof pkt.text === 'string') {
+      let c = db.contacts.find(x => x.voraId === fromCode);
+      if (!c) {
+        c = addContactAndSync(fromCode, pkt.fromName, pkt.fromColor, { openChatAfter: false, sendSync: false });
+      }
+      if (!c) return;
+      if (pkt.fromName && c.name === c.voraId) c.name = pkt.fromName;
+      if (pkt.fromColor && !c.color) c.color = pkt.fromColor;
+      if (!c.messages.some(m => m.id && m.id === pkt.msgId)) {
+        const msgTime = pkt.ts ? new Date(pkt.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : timeNow();
+        c.messages.push({ id: pkt.msgId, from: 'them', text: pkt.text, time: msgTime });
+        // Move contact to top of list
+        db.contacts = [c, ...db.contacts.filter(x => x.id !== c.id)];
+        if (state.activeChatId === c.id) {
+          c.unread = 0;
+          writeStore();
+          renderChatMsgs();
+        } else {
+          c.unread = (c.unread || 0) + 1;
+          writeStore();
+          if (state.activeTab === 'chats') renderChats($('tab-body'));
+          toast(`${c.name}: ${pkt.text.slice(0, 40)}`);
+        }
       }
     }
   }
+
+  async function pollRelay() {
+    if (!db.user) return;
+    const since = db.lastSyncTs ? Math.max(0, db.lastSyncTs - 5) : '24h';
+    try {
+      const res = await fetch(`${RELAY_BASE}/${inboxTopic(db.user.voraId)}/json?poll=1&since=${since}`);
+      if (!res.ok) return;
+      const text = await res.text();
+      if (!text.trim()) return;
+      const lines = text.trim().split('\n');
+      for (const line of lines) {
+        try {
+          const ev = JSON.parse(line);
+          if (ev && ev.event === 'message' && ev.message) {
+            handleRelayPacket(ev.message, ev.time);
+          }
+        } catch (e) {}
+      }
+    } catch (e) {}
+  }
+
+  function stopRelay() {
+    if (state.relaySource) {
+      try { state.relaySource.close(); } catch (e) {}
+      state.relaySource = null;
+    }
+    if (state.relayReconnectTimer) {
+      clearTimeout(state.relayReconnectTimer);
+      state.relayReconnectTimer = null;
+    }
+    state.relayOnline = false;
+  }
+
+  function startRelay() {
+    if (!db.user) return;
+    stopRelay();
+    const topic = inboxTopic(db.user.voraId);
+    const since = db.lastSyncTs ? Math.max(0, db.lastSyncTs - 5) : '24h';
+    pollRelay();
+    try {
+      const es = new EventSource(`${RELAY_BASE}/${topic}/sse?since=${since}`);
+      state.relaySource = es;
+      es.onopen = () => {
+        state.relayOnline = true;
+        updateRelayBadge();
+      };
+      es.onmessage = (e) => {
+        state.relayOnline = true;
+        try {
+          const ev = JSON.parse(e.data);
+          if (ev && ev.event === 'message' && ev.message) {
+            handleRelayPacket(ev.message, ev.time);
+          }
+        } catch (err) {}
+      };
+      es.onerror = () => {
+        state.relayOnline = false;
+        updateRelayBadge();
+        try { es.close(); } catch (err) {}
+        state.relaySource = null;
+        if (!state.relayReconnectTimer && db.user) {
+          state.relayReconnectTimer = setTimeout(() => {
+            state.relayReconnectTimer = null;
+            startRelay();
+          }, 4000);
+        }
+      };
+    } catch (e) {
+      state.relayOnline = false;
+      updateRelayBadge();
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && db.user) {
+      pollRelay();
+      if (!state.relaySource) startRelay();
+    }
+  });
+  window.addEventListener('online', () => {
+    if (db.user) startRelay();
+  });
 
   // Normalized Signature Comparison
   function normalizeSig(strokes) {
@@ -1229,6 +1504,7 @@ document.addEventListener('DOMContentLoaded', () => {
     main.classList.remove('hidden');
     main.style.display = 'flex';
     renderApp();
+    startRelay();
     checkIncomingCode();
   }
 
@@ -1677,12 +1953,13 @@ document.addEventListener('DOMContentLoaded', () => {
     document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === state.activeTab));
     const body = $('tab-body');
     const actions = $('header-actions');
-    $('header-sub').textContent = db.user ? db.user.voraId : '';
+    updateRelayBadge();
     actions.innerHTML = '';
 
     if (state.activeTab === 'chats') {
       $('header-title').textContent = 'Chats';
-      actions.innerHTML = `<button type="button" class="btn-ghost" id="hdr-add-btn">+ Add</button>`;
+      actions.innerHTML = `<button type="button" class="btn-ghost" id="hdr-scan-btn">📷 Scan</button><button type="button" class="btn-ghost" id="hdr-add-btn">+ Add</button>`;
+      $('hdr-scan-btn').addEventListener('click', () => openQrModal('scan'));
       $('hdr-add-btn').addEventListener('click', () => openQrModal('enter'));
       renderChats(body);
     } else if (state.activeTab === 'calls') {
@@ -1705,26 +1982,34 @@ document.addEventListener('DOMContentLoaded', () => {
         <div class="empty-state">
           <div class="empty-icon">💬</div>
           <h3 style="margin:0; font-size:16px;">No chats yet</h3>
-          <p style="margin:0; font-size:12px; color:var(--muted); max-width:240px;">Add someone with their Vora Code or share your QR code to start messaging.</p>
+          <p style="margin:0; font-size:12px; color:var(--muted); max-width:240px;">Scan a friend's QR code or share yours — it automatically adds both phones so you can message right away.</p>
           <div style="display:flex; flex-direction:column; gap:8px; width:100%; max-width:230px; margin-top:8px;">
-            <button type="button" class="btn-primary" id="empty-add-btn">+ Add Contact</button>
+            <button type="button" class="btn-primary" id="empty-scan-btn">📷 Scan QR Code</button>
             <button type="button" class="btn-secondary" id="empty-qr-btn">Show My QR</button>
+            <button type="button" class="btn-ghost" id="empty-add-btn">Enter Vora Code</button>
           </div>
         </div>`;
+      $('empty-scan-btn').addEventListener('click', () => openQrModal('scan'));
       $('empty-add-btn').addEventListener('click', () => openQrModal('enter'));
       $('empty-qr-btn').addEventListener('click', () => openQrModal('myqr'));
       return;
     }
     body.innerHTML = db.contacts.map(c => {
       const last = c.messages[c.messages.length - 1];
+      const unread = c.unread > 0
+        ? `<span style="background:var(--accent); color:#fff; font-size:10px; font-weight:700; padding:2px 7px; border-radius:999px; flex-shrink:0;">${c.unread}</span>`
+        : '';
       return `<button type="button" class="list-item" data-chat-id="${c.id}">
         <div class="avatar" style="background:${c.color || COLORS[0]};">${esc(initials(c.name))}</div>
         <div style="flex:1; min-width:0;">
-          <div style="display:flex; justify-content:space-between; gap:8px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
             <strong style="font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(c.name)}</strong>
             <span style="font-size:10px; color:var(--muted);">${last ? esc(last.time) : ''}</span>
           </div>
-          <div style="font-size:12px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${last ? esc(last.text) : esc(c.voraId)}</div>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:2px;">
+            <div style="font-size:12px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${last ? esc(last.text) : esc(c.voraId)}</div>
+            ${unread}
+          </div>
         </div>
       </button>`;
     }).join('');
@@ -1802,7 +2087,28 @@ document.addEventListener('DOMContentLoaded', () => {
   function renderProfile(body) {
     const u = db.user;
     if (!u) return;
-    const qrPayload = getShareUrl(u.voraId) || `vora://add?code=${u.voraId}&name=${encodeURIComponent(u.name)}`;
+    const notifPerm = ('Notification' in window) ? Notification.permission : 'unsupported';
+    body.innerHTML = `
+      <div class="auth-card" style="padding:18px; text-align:center; gap:12px;">
+        <div class="avatar" style="width:62px; height:62px; font-size:22px; margin:0 auto; background:${u.color || COLORS[0]};">${esc(initials(u.name))}</div>
+        <div>
+          <div style="font-size:18px; font-weight:800;">${esc(u.name)}</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:2px;">@${esc(u.handle || 'vora')}</div>
+        </div>
+        <div class="qr-box"><canvas id="profile-qr-canvas" width="220" height="220"></canvas></div>
+        <div style="font-size:16px; font-weight:800; letter-spacing:0.06em;">${esc(u.voraId)}</div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+          <button type="button" class="btn-secondary" id="prof-copy-btn">Copy Code</button>
+          <button type="button" class="btn-primary" id="prof-share-btn">Share</button>
+        </div>
+      </div>
+      <div class="auth-card" style="padding:14px; gap:8px;">
+        <button type="button" class="btn-secondary" id="prof-notif-btn">Notifications (${esc(notifPerm)})</button>
+        <button type="button" class="btn-secondary" id="prof-lock-btn">Lock App Now</button>
+        <button type="button" class="btn-secondary" id="prof-chglock-btn">Change Lock Method</button>
+        <button type="button" class="btn-ghost" id="prof-reset-btn" style="color:var(--danger); border-color:rgba(244,63,94,0.35);">Reset & Generate New Code</button>
+      </div>`;
+    const qrPayload = getShareUrl(u.voraId, u.name) || `vora://add?code=${u.voraId}&name=${encodeURIComponent(u.name)}`;
     drawQrCanvas($('profile-qr-canvas'), qrPayload);
     $('prof-copy-btn').addEventListener('click', () => copyText(u.voraId));
     $('prof-share-btn').addEventListener('click', () => shareCode(u));
@@ -1815,6 +2121,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('prof-chglock-btn').addEventListener('click', () => { state.verifyingForChange = true; showAuthScreen('unlock'); });
     $('prof-reset-btn').addEventListener('click', () => {
       openConfirm('Reset & Generate New Code?', 'Your current profile, contacts, and lock will be cleared.', () => {
+        stopRelay();
         try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
         db = emptyStore();
         showAuthScreen('step1');
@@ -1823,7 +2130,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function shareCode(u) {
-    const url = getShareUrl(u.voraId);
+    const url = getShareUrl(u.voraId, u.name);
     const text = url
       ? `Add me on Vora with code ${u.voraId}\n${url}`
       : `Add me on Vora with code: ${u.voraId} (share link activates once hosted online)`;
@@ -1844,6 +2151,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const c = db.contacts.find(x => x.id === id);
     if (!c) return;
     state.activeChatId = id;
+    if (c.unread) {
+      c.unread = 0;
+      writeStore();
+    }
     $('chat-avatar').textContent = initials(c.name);
     $('chat-avatar').style.background = c.color || COLORS[0];
     $('chat-name').textContent = c.name;
@@ -1855,25 +2166,48 @@ document.addEventListener('DOMContentLoaded', () => {
     const c = db.contacts.find(x => x.id === state.activeChatId);
     const box = $('chat-msgs');
     if (!c || !c.messages.length) {
-      box.innerHTML = `<div style="text-align:center; font-size:12px; color:var(--muted); margin:auto;">No messages yet</div>`;
+      box.innerHTML = `<div style="text-align:center; font-size:12px; color:var(--muted); margin:auto;">No messages yet — say hi!</div>`;
       return;
     }
-    box.innerHTML = c.messages.map(m => `
+    box.innerHTML = c.messages.map(m => {
+      let tick = '';
+      if (m.from === 'me') {
+        tick = m.status === 'sending' ? '…' : (m.status === 'failed' ? '!' : '✓✓');
+      }
+      return `
       <div class="bubble ${m.from === 'me' ? 'me' : 'them'}">
         <div>${esc(m.text)}</div>
-        <div class="bubble-meta">${esc(m.time)} ${m.from === 'me' ? '✓✓' : ''}</div>
-      </div>`).join('');
+        <div class="bubble-meta">${esc(m.time)} ${tick}</div>
+      </div>`;
+    }).join('');
     box.scrollTop = box.scrollHeight;
   }
-  function sendChatMsg() {
+  async function sendChatMsg() {
     const val = $('chat-input').value.trim();
-    if (!val || !state.activeChatId) return;
+    if (!val || !state.activeChatId || !db.user) return;
     const c = db.contacts.find(x => x.id === state.activeChatId);
     if (!c) return;
-    c.messages.push({ from: 'me', text: val, time: timeNow() });
+    const msgId = makeMsgId();
+    const msgObj = { id: msgId, from: 'me', text: val, time: timeNow(), status: 'sending' };
+    c.messages.push(msgObj);
+    db.contacts = [c, ...db.contacts.filter(x => x.id !== c.id)];
     $('chat-input').value = '';
     writeStore();
     renderChatMsgs();
+
+    const ok = await relaySend(c.voraId, {
+      type: 'chat',
+      msgId,
+      fromCode: db.user.voraId,
+      fromName: db.user.name || db.user.voraId,
+      fromColor: db.user.color || COLORS[0],
+      text: val,
+      ts: Date.now()
+    });
+    msgObj.status = ok ? 'sent' : 'failed';
+    writeStore();
+    if (state.activeChatId === c.id) renderChatMsgs();
+    if (!ok) toast('Failed to send — check internet connection');
   }
   $('chat-back-btn').addEventListener('click', () => { $('chat-overlay').classList.add('hidden'); state.activeChatId = null; renderApp(); });
   $('chat-send-btn').addEventListener('click', sendChatMsg);
@@ -1898,10 +2232,17 @@ document.addEventListener('DOMContentLoaded', () => {
     switchQrTab(tab || 'myqr');
   }
   function stopScanCam() {
+    if (state.scanRaf) {
+      cancelAnimationFrame(state.scanRaf);
+      state.scanRaf = null;
+    }
+    state.scanBusy = false;
     if (state.scanStream) {
       state.scanStream.getTracks().forEach(t => t.stop());
       state.scanStream = null;
     }
+    const vid = $('scan-video');
+    if (vid) vid.srcObject = null;
   }
   function switchQrTab(tab) {
     stopScanCam();
@@ -1912,26 +2253,85 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (tab === 'myqr' && db.user) {
       $('modal-my-code').textContent = db.user.voraId;
-      const qrPayload = getShareUrl(db.user.voraId) || `vora://add?code=${db.user.voraId}`;
+      const qrPayload = getShareUrl(db.user.voraId, db.user.name) || `vora://add?code=${db.user.voraId}&name=${encodeURIComponent(db.user.name)}`;
       drawQrCanvas($('modal-qr-canvas'), qrPayload);
     } else if (tab === 'scan') {
       tryStartScanCam();
     }
   }
+  function handleScannedQrText(rawText) {
+    const parsed = parseVoraQr(rawText);
+    if (!parsed || !parsed.code) return false;
+    stopScanCam();
+    $('qr-modal').classList.add('hidden');
+    try { if (navigator.vibrate) navigator.vibrate(60); } catch (e) {}
+    addContactAndSync(parsed.code, parsed.name, null, { openChatAfter: true, sendSync: true });
+    return true;
+  }
   async function tryStartScanCam() {
     const st = $('scan-status');
     const vid = $('scan-video');
+    st.classList.remove('hidden');
+    st.textContent = 'Starting camera...';
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('no cam');
-      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      const s = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false
+      });
       state.scanStream = s;
       vid.srcObject = s;
+      vid.setAttribute('playsinline', 'true');
       await vid.play();
-      st.textContent = 'Camera active';
-      setTimeout(() => st.classList.add('hidden'), 1200);
+      st.textContent = 'Scanning — point at a Vora QR code';
+
+      if (!state.scanCanvas) state.scanCanvas = document.createElement('canvas');
+      if (!state.scanDetector && 'BarcodeDetector' in window) {
+        try { state.scanDetector = new window.BarcodeDetector({ formats: ['qr_code'] }); } catch (e) {}
+      }
+
+      const scanFrame = async () => {
+        if (!state.scanStream) return;
+        if (vid.readyState >= 2 && vid.videoWidth > 0 && !state.scanBusy) {
+          state.scanBusy = true;
+          try {
+            let found = null;
+            // 1) Try native BarcodeDetector first if available
+            if (state.scanDetector) {
+              try {
+                const codes = await state.scanDetector.detect(vid);
+                if (codes && codes.length && codes[0].rawValue) found = codes[0].rawValue;
+              } catch (e) {}
+            }
+            // 2) Fallback / primary cross-browser decoder: jsQR (works on iOS Safari & Android Chrome)
+            if (!found && typeof window.jsQR === 'function') {
+              const scale = Math.min(1, 640 / vid.videoWidth);
+              const cw = Math.max(1, Math.floor(vid.videoWidth * scale));
+              const ch = Math.max(1, Math.floor(vid.videoHeight * scale));
+              const canvas = state.scanCanvas;
+              if (canvas.width !== cw || canvas.height !== ch) {
+                canvas.width = cw;
+                canvas.height = ch;
+              }
+              const ctx = canvas.getContext('2d', { willReadFrequently: true });
+              ctx.drawImage(vid, 0, 0, cw, ch);
+              const imgData = ctx.getImageData(0, 0, cw, ch);
+              const qr = window.jsQR(imgData.data, cw, ch, { inversionAttempts: 'attemptBoth' });
+              if (qr && qr.data) found = qr.data;
+            }
+            if (found && handleScannedQrText(found)) {
+              state.scanBusy = false;
+              return;
+            }
+          } catch (e) {}
+          state.scanBusy = false;
+        }
+        state.scanRaf = requestAnimationFrame(scanFrame);
+      };
+      state.scanRaf = requestAnimationFrame(scanFrame);
     } catch (e) {
       st.classList.remove('hidden');
-      st.textContent = 'Camera unavailable. Use “Enter Code”.';
+      st.textContent = 'Camera unavailable. Allow camera access or use “Enter Code”.';
     }
   }
   document.querySelectorAll('[data-qr-tab]').forEach(b => b.addEventListener('click', () => switchQrTab(b.dataset.qrTab)));
@@ -1940,26 +2340,20 @@ document.addEventListener('DOMContentLoaded', () => {
   $('modal-share-code').addEventListener('click', () => db.user && shareCode(db.user));
   $('modal-copy-link').addEventListener('click', () => {
     if (!db.user) return;
-    const url = getShareUrl(db.user.voraId);
+    const url = getShareUrl(db.user.voraId, db.user.name);
     if (url) copyText(url);
     else toast('Link activates once hosted online');
   });
   $('add-code-submit').addEventListener('click', () => {
-    const code = $('add-code-input').value.trim().toUpperCase();
-    if (!code) { $('add-code-error').textContent = 'Enter a Vora Code.'; return; }
+    const raw = $('add-code-input').value.trim();
+    const parsed = parseVoraQr(raw);
+    if (!parsed || !parsed.code) { $('add-code-error').textContent = 'Enter a valid Vora Code or share link.'; return; }
     $('add-code-error').textContent = '';
-    const nick = $('add-nick-input').value.trim() || code;
-    let c = db.contacts.find(x => x.voraId === code);
-    if (!c) {
-      c = { id: 'c_' + Date.now(), voraId: code, name: nick, note: '', color: COLORS[Math.floor(Math.random() * COLORS.length)], messages: [] };
-      db.contacts.unshift(c);
-      writeStore();
-    }
+    const nick = $('add-nick-input').value.trim() || parsed.name || '';
     $('add-code-input').value = '';
     $('add-nick-input').value = '';
     $('qr-modal').classList.add('hidden');
-    renderApp();
-    openChat(c.id);
+    addContactAndSync(parsed.code, nick, null, { openChatAfter: true, sendSync: true });
   });
 
   function openEditContact(id) {
